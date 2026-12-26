@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture test</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { max-width: 720px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  #stage { position: relative; aspect-ratio: 4 / 3; margin: 16px 0; background: #15181c; border-radius: 10px; overflow: hidden; touch-action: none; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  video { transform: scaleX(-1); object-fit: cover; }
+  #status { font-size: 1.6rem; font-weight: 600; min-height: 1.5em; margin: 0; }
+  button { font: inherit; padding: 8px 14px; margin-right: 8px; cursor: pointer; }
+  li { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Gesture test</h1>
+<p>Swipe left, swipe right or draw a circle. Hold still for a second before each one. Video stays on this computer.</p>
+<button id="camera">Use camera</button><button id="mouse">Use mouse</button>
+<div id="stage"><video id="video" playsinline muted></video><canvas id="canvas" width="640" height="480"></canvas></div>
+<p id="status" role="status">Choose camera or mouse</p>
+<ol id="log" reversed></ol>
+
+<script type="module">
+import { Detector, parseWeights } from "./gesture.js";
+import { loadTracker } from "./hand.js";
+
+const PALM_METRES = 0.09;  // wrist to middle knuckle, used to turn pixels into metres
+const NAMES = { swipe_left: "← Swipe left", swipe_right: "Swipe right →", circle: "◯ Circle" };
+const PROMPTS = { "no hand": "Show me your open hand", "hold still": "Hold still…", ready: "Ready: make a gesture" };
+
+const $ = (id) => document.getElementById(id);
+const [video, canvas, status, log] = ["video", "canvas", "status", "log"].map($);
+const draw = canvas.getContext("2d");
+let detector, mode, trail = [], showUntil = 0;
+
+async function start(newMode) {
+  mode = newMode;
+  video.srcObject?.getTracks().forEach((t) => t.stop());
+  video.srcObject = null;
+  trail = [];
+  const reply = await fetch("../firmware/gesture_classifier/model_weights.h", { cache: "no-store" });
+  if (!reply.ok) throw new Error("Could not load the model. Start the server from the project folder.");
+  detector = new Detector(parseWeights(await reply.text()));
+}
+
+// x, y: position in metres, right and up. px, py: where to draw it.
+function handAt(t, x, y, px, py) {
+  const found = detector.add(t, x, y);
+  trail.push([px, py]);
+  if (trail.length > 40) trail.shift();
+  if (found) {
+    const text = `${NAMES[found.label]} (${Math.round(found.confidence * 100)}%)`;
+    status.textContent = text;
+    showUntil = t + 1500;
+    const item = document.createElement("li");
+    item.textContent = text;
+    log.prepend(item);
+  }
+}
+
+function render(t) {
+  if (t > showUntil) status.textContent = PROMPTS[detector.state];
+  draw.clearRect(0, 0, canvas.width, canvas.height);
+  draw.strokeStyle = draw.fillStyle = detector.state === "ready" ? "#3ddc84" : "#ffb020";
+  draw.lineWidth = 5;
+  draw.lineCap = draw.lineJoin = "round";
+  draw.beginPath();
+  trail.forEach(([x, y]) => draw.lineTo(x, y));
+  draw.stroke();
+  if (trail.length) {
+    draw.beginPath();
+    draw.arc(...trail.at(-1), 9, 0, 2 * Math.PI);
+    draw.fill();
+  }
+}
+
+async function useCamera() {
+  await start("camera");
+  status.textContent = "Loading the hand tracker…";
+  const tracker = await loadTracker();
+  status.textContent = "Allow the camera when your browser asks";
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, frameRate: { ideal: 60 } } });
+  if (mode !== "camera") return stream.getTracks().forEach((t) => t.stop());
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+
+  let metresPerPixel, lastFrame = -1, lastSeen = 0;
+  const loop = () => {
+    if (mode !== "camera" || video.srcObject !== stream) return tracker.close();
+    requestAnimationFrame(loop);
+    if (video.currentTime === lastFrame) return;
+    lastFrame = video.currentTime;
+    const t = performance.now();
+    const hand = tracker.detectForVideo(video, t).landmarks[0];
+    if (hand) {
+      if (t - lastSeen > 400) metresPerPixel = undefined;
+      lastSeen = t;
+      // Mirrored, so moving your hand to your right counts as right.
+      const at = (i) => [(1 - hand[i].x) * canvas.width, hand[i].y * canvas.height];
+      const palm = [0, 5, 9, 13, 17].map(at);
+      const px = palm.reduce((s, p) => s + p[0], 0) / 5, py = palm.reduce((s, p) => s + p[1], 0) / 5;
+      const size = PALM_METRES / Math.hypot(palm[0][0] - palm[2][0], palm[0][1] - palm[2][1]);
+      metresPerPixel = metresPerPixel ? metresPerPixel + 0.02 * (size - metresPerPixel) : size;
+      // Measured from the middle, so small changes in scale barely move the hand.
+      handAt(t, (px - canvas.width / 2) * metresPerPixel, (canvas.height / 2 - py) * metresPerPixel, px, py);
+    } else if (t - lastSeen > 400) {
+      detector.reset();
+      trail = [];
+    }
+    render(t);
+  };
+  loop();
+}
+
+async function useMouse() {
+  await start("mouse");
+  canvas.width = 640;
+  canvas.height = 480;
+  let at = null;
+  canvas.onpointermove = (e) => {
+    const box = canvas.getBoundingClientRect();
+    at = [(e.clientX - box.left) / box.width * 640, (e.clientY - box.top) / box.height * 480];
+  };
+  canvas.onpointerleave = () => { at = null; };
+  const mine = detector;
+  const loop = () => {
+    if (mode !== "mouse" || detector !== mine) return;
+    requestAnimationFrame(loop);
+    const t = performance.now();
+    if (at) handAt(t, at[0] / 1000, -at[1] / 1000, ...at);  // the box is 64 cm wide
+    else { detector.reset(); trail = []; }
+    render(t);
+    if (!at && t > showUntil) status.textContent = "Move the mouse into the box";
+  };
+  loop();
+}
+
+const run = (action) => () => action().catch((error) => {
+  mode = null;
+  status.textContent = error.name === "NotAllowedError"
+    ? "The camera is blocked. Allow it for this page, then try again."
+    : `Something went wrong: ${error.message}`;
+});
+$("camera").onclick = run(useCamera);
+$("mouse").onclick = run(useMouse);
+</script>
+</body>
+</html>

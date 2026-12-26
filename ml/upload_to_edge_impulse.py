@@ -2,7 +2,7 @@ import os
 import subprocess
 import glob
 
-DATA_DIR = "data/raw"
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data/recorded")
 GESTURES = ["idle", "swipe_left", "swipe_right", "circle"]
 
 print("Logging into Edge Impulse...")

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air drawing</title>
+<style>
+  :root { color-scheme: dark; font: 18px/1.4 system-ui, sans-serif; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #111; color: #eee; }
+  #stage { position: relative; flex: 1; min-height: 0; }
+  video, canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+  video { transform: scaleX(-1); }
+  footer { padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+  #status { flex: 1 1 320px; font-size: 1.5rem; font-weight: 600; margin: 0; }
+  #teach[hidden] { display: block; visibility: hidden; }  /* keeps its space, so the video does not jump */
+  #taught button { margin-right: 6px; }
+  small { flex-basis: 100%; color: #aaa; }
+  input, button { font: inherit; padding: 6px 10px; }
+</style>
+</head>
+<body>
+<div id="stage"><video id="video" playsinline muted></video><canvas id="canvas"></canvas></div>
+<footer>
+  <p id="status" role="status">Loading…</p>
+  <form id="teach" hidden>
+    <label for="name">Not right, or new? It's a</label>
+    <input id="name" required maxlength="30" autocomplete="off" size="12">
+    <button>Teach</button>
+  </form>
+  <div id="taught"></div>
+  <small id="help">Point one finger, or hold Space, to draw. Esc clears. <span id="fps"></span></small>
+</footer>
+<script type="module">
+import { loadTracker } from "./hand.js";
+import { normalise, recognise } from "./shapes.js";
+import { isPointing, Pen, smoother } from "./tracking.js";
+
+const [video, canvas, status, teach, name, taught, fps] =
+  ["video", "canvas", "status", "teach", "name", "taught", "fps"].map((id) => document.getElementById(id));
+const ink = canvas.getContext("2d"), pen = new Pen(), smooth = smoother();
+const HELP = "Point one finger to draw. Open your hand when done.";
+let learned = JSON.parse(localStorage.learned ?? "[]"), space = false, spaceBefore = false, frames = 0, countedFrom = 0;
+
+const say = (text) => { if (status.textContent !== text) status.textContent = text; };
+
+function save() {
+  localStorage.learned = JSON.stringify(learned);
+  taught.replaceChildren(...[...new Set(learned.map((l) => l.name))].map((label) => {
+    const button = document.createElement("button");
+    button.textContent = `${label} ×`;
+    button.ariaLabel = `Forget ${label}`;
+    button.onclick = () => { learned = learned.filter((l) => l.name !== label); save(); };
+    return button;
+  }));
+}
+
+function clear() {
+  pen.clear();
+  teach.hidden = true;
+  say(HELP);
+}
+
+function finish() {
+  const xs = pen.points.map((p) => p[0]), ys = pen.points.map((p) => p[1]);
+  const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  if (pen.points.length < 8 || size < canvas.width / 10) return clear();
+  const found = recognise(pen.points, learned);
+  say(found ? `That's a ${found}` : "That's a new one. What is it?");
+  teach.hidden = false;
+}
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  if (video.currentTime === frame.last) return;
+  frame.last = video.currentTime;
+  const seen = frame.tracker.detectForVideo(video, t), hand = seen.landmarks[0], w = canvas.width;
+  const tip = hand && smooth(t, [1 - hand[8].x, hand[8].y * canvas.height / w]).map((v) => v * w);
+
+  if (!name.value) {  // a half-typed name keeps its drawing
+    const want = space || Boolean(hand && isPointing(seen.worldLandmarks[0]));
+    const event = pen.step(t, want, tip, space || spaceBefore);
+    spaceBefore = space;
+    if (event === "start") { teach.hidden = true; say("Drawing…"); }
+    if (event === "end") finish();
+    else if (pen.drawing) say(hand || t - pen.since < 300 ? "Drawing…" : "Lost your hand. Slow down, or add more light.");
+  }
+
+  ink.clearRect(0, 0, w, canvas.height);
+  ink.lineWidth = w / 80;
+  ink.lineCap = ink.lineJoin = "round";
+  ink.strokeStyle = ink.fillStyle = pen.drawing ? "#ffb020" : "#3ddc84";
+  ink.beginPath();
+  pen.points.forEach(([x, y], i) => {  // curve through the midpoints instead of joining dots
+    const [nx, ny] = pen.points[i + 1] ?? [x, y];
+    ink.quadraticCurveTo(x, y, (x + nx) / 2, (y + ny) / 2);
+  });
+  ink.stroke();
+  if (tip) {  // ring = following your finger, solid = drawing
+    ink.lineWidth = w / 250;
+    ink.beginPath();
+    ink.arc(...tip, w / 70, 0, 2 * Math.PI);
+    pen.drawing ? ink.fill() : ink.stroke();
+  }
+
+  frames++;
+  if (t - countedFrom > 2000) {
+    const rate = Math.round(frames * 1000 / (t - countedFrom));
+    fps.textContent = `${rate} frames a second${rate < 20 ? ": slow, more light may help" : ""}`;
+    frames = 0;
+    countedFrom = t;
+  }
+}
+
+teach.onsubmit = (event) => {
+  event.preventDefault();
+  const label = name.value.trim().toLowerCase();
+  if (!label) return;
+  learned.push({ name: label, points: normalise(pen.points) });
+  save();
+  name.value = "";
+  name.blur();
+  teach.hidden = true;
+  say(`Got it, that's a ${label}. Draw it again to check.`);
+};
+// Only when nothing is focused, so Space still types in the box and presses buttons.
+onkeydown = (event) => {
+  if (event.key === "Escape") { name.value = ""; name.blur(); clear(); }
+  if (event.key === " " && event.target === document.body) { event.preventDefault(); space = true; }
+};
+onkeyup = (event) => { if (event.key === " ") space = false; };
+onblur = () => { space = false; };
+save();
+
+try {
+  frame.tracker = await loadTracker();
+  say("Allow the camera when asked");
+  video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: { ideal: 60 } } });
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  say(HELP);
+  requestAnimationFrame(frame);
+} catch (error) {
+  say(error.name === "NotAllowedError" ? "The camera is blocked. Allow it, then reopen the app."
+    : `Could not start: ${error.message}`);
+}
+</script>
+</body>
+</html>
